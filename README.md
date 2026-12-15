@@ -34,7 +34,7 @@ npm run demo -- --deny
 | APPROVED | ApeX → zkLink | `digest` 和 `sig` |
 | DENIED | ApeX → zkLink | `reason`，无业务签名 |
 
-`commitInputs` 包含按高度排序的原始 `commitBlocks` calldata。`proofInput` 使用已有二参数 `proveBlocks` 编码传递完整证明和已存区块。样本中的 `decoded`、`signedFields` 供实现对照，线上请求无需提供。Kafka key 和 payload.id 均须等于独立复算的 digest。
+`commitInputs` 包含按高度排序的原始 `commitBlocks` calldata。`proofInput` 使用已有二参数 `proveBlocks` 编码传递完整证明和已存区块。样本中的 `decoded`、`signedFields` 供实现对照，线上请求无需提供。Kafka key、消息顶层的 `id` 和通过时的 `body.digest` 都必须等于独立复算的摘要。
 
 1. [解码器](src/decoder/commit.js) 源自 [apex-commit-decoder](https://github.com/Evan-zkLinkLabs/apex-commit-decoder)。按 23 字节 chunk 解码 publicData，检查链上操作偏移，重算 commitment、待执行操作哈希和同步哈希。
 2. [协议校验](src/protocol.js) 按 prove 首尾块取交集，检查连续性、父块链接、每个 StoredBlockInfo 的 ABI 哈希和证明承诺的低 253 位。一次 prove 可跨多笔 commit，也可仅覆盖首尾 commit 的一部分。
@@ -69,6 +69,19 @@ APEX_TEST_MOCK=1 node bin/reviewer.js /path/to/config.json 4</path/to/approval.k
 ```
 
 [Kafka 传输](src/transport.js) 使用 `<topic>-<run>-reviewer` 消费组。消息 key 为 0x 开头的 32 字节摘要字符串，value 为 UTF-8 JSON，字段为 `v: 3, topic, run, id, kind, body`，没有外层 payload 或 signature。id 等于 key。APPROVED 的 body 只含 digest 和 73 字节 sig。DENIED 的 body 只含 reason。
+
+下例是通过时 Kafka value 的结构。省略号代表十六进制数据，实际接入时从请求沿用 `topic`、`run` 和核对过的 `id`。拒绝时将 `kind` 改成 `DENIED`，将整个 `body` 换为 `{"reason":"INDEPENDENT_CHECK_FAILED"}`。
+
+```json
+{
+  "v": 3,
+  "topic": "apex-test-proof-approval-example",
+  "run": "replace-with-shared-run-id",
+  "id": "0x…",
+  "kind": "APPROVED",
+  "body": { "digest": "0x…", "sig": "0x…" }
+}
+```
 
 服务忽略其他会话、自己的回包和格式不符的消息。有效请求的回复写入 Kafka 后才提交消费位点。审批结果先落盘，重试时复用。在同一链、代理、审批人、epoch、nonce 的有效期内仅接受同一摘要。演练使用单分区、单实例及 930000 字节消息上限。
 
