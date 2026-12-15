@@ -21,13 +21,12 @@ function wallet(fd, expected) {
 async function main() {
   if (process.env.APEX_TEST_MOCK !== "1" || process.argv.length !== 3) {
     console.error(
-      "Usage: APEX_TEST_MOCK=1 node bin/reviewer.js /path/to/config.json (transport FD 3, approval FD 4)"
+      "Usage: APEX_TEST_MOCK=1 node bin/reviewer.js /path/to/config.json (approval FD 4)"
     );
     process.exitCode = 1;
     return;
   }
   const config = validate(JSON.parse(fs.readFileSync(process.argv[2], "utf8")));
-  const transport = wallet(3, config.peers.reviewer);
   const approver = wallet(4, config.cfg.approver);
   const reviewer = new IndependentReviewer(
     config.cfg,
@@ -35,7 +34,7 @@ async function main() {
     mockRecords(),
     new FileJournal(config.stateDir)
   );
-  const service = await connect(config, reviewer, transport);
+  const service = await connect(config, reviewer);
   async function stop() {
     await service.close();
     process.exit(0);

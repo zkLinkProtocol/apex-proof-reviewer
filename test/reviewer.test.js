@@ -14,32 +14,23 @@ const { IndependentReviewer, mockRecords, MemoryJournal, review } = require("../
 const { validate } = require("../src/config");
 const { messageHandler, readRequest } = require("../src/transport");
 const { request: sample } = require("../examples/approval-example.json");
-const approver = e.Wallet.createRandom(),
-  zklink = e.Wallet.createRandom(),
-  wallet = e.Wallet.createRandom();
+const approver = e.Wallet.createRandom();
+const other = e.Wallet.createRandom();
 const config = require("../examples/config.example.json");
 config.cfg.approver = approver.address;
-config.peers = { zklink: zklink.address, reviewer: wallet.address };
 const { cfg, topic, run } = validate(config);
 const now = 1000,
   body = { ...sample, deadline: 1900 };
 const batch = inspect(body, cfg, now);
 const service = (overrides = {}, journal = new MemoryJournal()) =>
   new IndependentReviewer(cfg, approver, mockRecords(overrides), journal);
-const digest = (s) => e.getBytes(e.keccak256(e.toUtf8Bytes(s)));
 
-async function request(fields = {}, signer = zklink) {
-  const inner = { v: 2, topic, run, kind: "REQUEST", id: batch.digest, body, ...fields };
-  const payload = JSON.stringify(inner);
-  const signature = await signer.signMessage(digest(payload));
+function request(fields = {}) {
+  const item = { v: 3, topic, run, kind: "REQUEST", id: batch.digest, body, ...fields };
   return {
     topic,
     partition: 0,
-    message: {
-      offset: "16",
-      key: Buffer.from(inner.id),
-      value: Buffer.from(JSON.stringify({ payload, signature })),
-    },
+    message: { offset: "16", key: Buffer.from(item.id), value: Buffer.from(JSON.stringify(item)) },
   };
 }
 
@@ -48,16 +39,17 @@ function harness(reviewer, failSend = false) {
   const handle = messageHandler({
     config,
     reviewer,
-    wallet,
     clock: () => now,
     producer: {
       send: async ({ topic: dst, acks, messages }) => {
         assert.equal(dst, topic);
         assert.equal(acks, -1);
         if (failSend) throw Error("broker unavailable");
-        const outer = JSON.parse(messages[0].value);
-        assert.equal(e.verifyMessage(digest(outer.payload), outer.signature), wallet.address);
-        const inner = JSON.parse(outer.payload);
+        const inner = JSON.parse(messages[0].value);
+        assert.deepEqual(Object.keys(inner).sort(), ["body", "id", "kind", "run", "topic", "v"]);
+        assert.equal(inner.v, 3);
+        assert.equal(inner.topic, topic);
+        assert.equal(inner.run, run);
         assert.equal(messages[0].key, inner.id);
         events.push(inner);
       },
@@ -89,7 +81,7 @@ test("invalid domain, malformed ABI, missing and duplicate commits fail", () => 
   for (const changes of [
     { chainId: 42161 },
     { proxy: e.ZeroAddress },
-    { submitter: wallet.address },
+    { submitter: other.address },
     { deadline: now },
     { deadline: now + 3601 },
     { epoch: 0 },
@@ -120,10 +112,10 @@ test("the proof and nonce are bound to the signature", async () => {
   assert.throws(() => verifyReply({ ...body, nonce: 1 }, reply, cfg, now), /different batch/);
   assert.throws(() => verifyReply(body, { ...reply, sig: "0x" }, cfg, now));
   assert.throws(() => verifyReply(body, reply, cfg, body.deadline));
-  assert.throws(() => verifyReply(body, reply, { ...cfg, approver: wallet.address }, now));
+  assert.throws(() => verifyReply(body, reply, { ...cfg, approver: other.address }, now));
 });
 
-test("approve after both checks, sign the message separately, then commit the offset", async () => {
+test("v3 reply has only the approval signature and is published before ack", async () => {
   const ids = [];
   const { events, handle } = harness(
     service({
@@ -137,7 +129,7 @@ test("approve after both checks, sign the message separately, then commit the of
       },
     })
   );
-  await handle(await request());
+  await handle(request());
   assert.equal(ids.length, 2);
   assert.equal(ids[0], ids[1]);
   assert.equal(events[0].kind, "APPROVED");
@@ -159,7 +151,7 @@ test("unavailable or mismatched business records and risk decisions never yield 
     { risk: async (item) => ({ decision: "BLOCK", record: item.key }) },
   ]) {
     const { events, handle } = harness(service(records));
-    await handle(await request());
+    await handle(request());
     assert.equal(events[0].kind, "DENIED");
     assert(!Object.hasOwn(events[0].body, "sig"));
     assert.equal(events[1], "ACK");
@@ -168,24 +160,26 @@ test("unavailable or mismatched business records and risk decisions never yield 
   await assert.rejects(() => review(flagged, mockRecords()), /manual/);
 });
 
-test("wrong request key is denied and untrusted traffic is ignored", async () => {
+test("digest mismatches are denied and misrouted messages never reach the signer", async () => {
   const { events, handle } = harness(service());
-  await handle(await request({ id: e.ZeroHash }));
+  await handle(request({ id: e.ZeroHash }));
   assert.equal(events[0].kind, "DENIED");
   for (const msg of [
-    await request({ run: "different-run" }),
-    await request({ kind: "APPROVED" }),
-    await request({ topic: "other" }),
+    request({ run: "different-run" }),
+    request({ kind: "APPROVED" }),
+    request({ topic: "other" }),
   ]) {
     assert.equal(readRequest(msg.message, config), null);
   }
-  const forged = await request({}, wallet);
-  assert.throws(() => readRequest(forged.message, config), /untrusted/);
-  const modified = await request();
-  modified.message.value = Buffer.from(
-    modified.message.value.toString().replace('"payload":', '"bad":')
-  );
-  assert.throws(() => readRequest(modified.message, config));
+  assert.equal(readRequest(request({ v: 2 }).message, config), null);
+  const mismatch = request();
+  mismatch.message.key = Buffer.from(e.ZeroHash);
+  assert.throws(() => readRequest(mismatch.message, config), /wrong message key/);
+  const wrapped = request();
+  wrapped.message.value = Buffer.from(JSON.stringify({payload:"{}",signature:"0x"}));
+  assert.throws(() => readRequest(wrapped.message, config));
+  assert.throws(() => readRequest(request({ extra: true }).message, config));
+  assert.equal(events.length, 2);
 });
 
 test("a failed broker send leaves the offset open and retry uses a durable approval", async (t) => {
@@ -193,11 +187,11 @@ test("a failed broker send leaves the offset open and retry uses a durable appro
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const make = () => service({}, new FileJournal(dir));
   const first = harness(make(), true);
-  await assert.rejects(async () => first.handle(await request()), /broker unavailable/);
+  await assert.rejects(async () => first.handle(request()), /broker unavailable/);
   assert.deepEqual(first.events, []);
   const stored = JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), "utf8"));
   const second = harness(make());
-  await second.handle(await request());
+  await second.handle(request());
   assert.deepEqual(second.events[0].body, stored.reply);
   await assert.rejects(() => make().approve({ ...body, deadline: 2000 }, now), /conflicting/);
   const later = await make().approve({ ...body, deadline: 2900 }, 1902);
@@ -206,6 +200,7 @@ test("a failed broker send leaves the offset open and retry uses a durable appro
 
 test("mock service rejects shared identities, production chain and arbitrary topics", () => {
   for (const changes of [
+    { peers: {} },
     { cfg: { ...cfg, chainId: 42161 } },
     { cfg: { ...cfg, approver: cfg.submitter } },
     { topic: "existing-queue" },

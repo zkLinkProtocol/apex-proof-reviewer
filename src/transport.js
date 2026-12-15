@@ -7,43 +7,34 @@ const { checkKeys } = require("./protocol");
 const { reviewerWorker } = require("./workers");
 
 const maxBytes = 930000;
-const messageDigest = (payload) => e.getBytes(e.keccak256(e.toUtf8Bytes(payload)));
 
-function readRequest(message, { topic, run, peers }) {
+// Kafka access is controlled by the broker. The business approval stays in body.sig.
+function readRequest(message, { topic, run }) {
   assert(message.value && message.value.length <= maxBytes, "record too large");
-  const outer = JSON.parse(message.value.toString("utf8"));
-  checkKeys(outer, "payload signature");
-  const inner = JSON.parse(outer.payload);
-  checkKeys(inner, "v topic run id kind body");
-  if (inner.kind !== "REQUEST" || inner.v !== 2 || inner.topic !== topic || inner.run !== run)
+  const item = JSON.parse(message.value.toString("utf8"));
+  checkKeys(item, "v topic run id kind body");
+  if (item.v !== 3 || item.topic !== topic || item.run !== run || item.kind !== "REQUEST")
     return null;
-  assert(e.isHexString(inner.id, 32) && inner.id === message.key?.toString(), "wrong message key");
-  assert.equal(
-    e.verifyMessage(messageDigest(outer.payload), outer.signature),
-    e.getAddress(peers.zklink),
-    "untrusted publisher"
-  );
-  return inner;
+  assert(e.isHexString(item.id, 32) && item.id === message.key?.toString(), "wrong message key");
+  return item;
 }
 
-async function wrapReply({ topic, run }, wallet, id, kind, body) {
+function wrapReply({ topic, run }, id, kind, body) {
   assert(kind === "APPROVED" || kind === "DENIED");
   checkKeys(body, kind === "APPROVED" ? "digest sig" : "reason");
   assert(e.isHexString(id, 32));
   if (kind === "APPROVED") assert(body.digest === id && e.isHexString(body.sig, 73));
-  const payload = JSON.stringify({ v: 2, topic, run, id, kind, body });
-  const signature = await wallet.signMessage(messageDigest(payload));
-  const value = JSON.stringify({ payload, signature });
+  const value = JSON.stringify({ v: 3, topic, run, id, kind, body });
   assert(Buffer.byteLength(value) <= maxBytes);
   return { key: id, value };
 }
 
 // KafkaJS processes a partition serially. We consume only the dedicated topic,
 // ignore our own replies, and ack a valid request only after its reply is durable.
-function messageHandler({ config, reviewer, wallet, clock, producer, consumer }) {
+function messageHandler({ config, reviewer, clock, producer, consumer }) {
   const { topic } = config;
   const publish = async (id, kind, body) => {
-    const record = await wrapReply(config, wallet, id, kind, body);
+    const record = wrapReply(config, id, kind, body);
     await producer.send({ topic, acks: -1, messages: [record] });
   };
   const handle = reviewerWorker({ reviewer, clock, publish });
@@ -53,7 +44,7 @@ function messageHandler({ config, reviewer, wallet, clock, producer, consumer })
     try {
       request = readRequest(message, config);
     } catch (_) {
-      console.warn("Discarded malformed or unauthenticated Kafka record", partition, message.offset);
+      console.warn("Discarded malformed Kafka record", partition, message.offset);
     }
     if (request) await handle(request);
     await consumer.commitOffsets([
@@ -62,7 +53,7 @@ function messageHandler({ config, reviewer, wallet, clock, producer, consumer })
   };
 }
 
-async function connect(config, reviewer, wallet) {
+async function connect(config, reviewer) {
   const { topic, run, broker } = config;
   const kafka = new Kafka({
     brokers: [broker],
@@ -95,7 +86,6 @@ async function connect(config, reviewer, wallet) {
     const eachMessage = messageHandler({
       config,
       reviewer,
-      wallet,
       clock: () => Math.floor(Date.now() / 1000),
       producer,
       consumer,

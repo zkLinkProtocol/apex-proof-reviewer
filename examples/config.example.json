@@ -5,10 +5,6 @@
     "submitter": "0x526212fBD41080B455aE81014B5B6bF859c30094",
     "approver": "<approval signer address>"
   },
-  "peers": {
-    "zklink": "<zkLink transport address>",
-    "reviewer": "<reviewer transport address>"
-  },
   "broker": "127.0.0.1:29092",
   "topic": "apex-test-proof-approval-example",
   "run": "replace-with-shared-run-id",

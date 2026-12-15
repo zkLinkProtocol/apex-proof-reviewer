@@ -8,10 +8,11 @@
   },
   "type": "commonjs",
   "scripts": {
-    "test": "node test/reviewer.test.js",
-    "verify": "node bin/verify.js",
+    "test": "node --test test/*.test.js",
+    "verify": "node verify.js",
     "demo": "node bin/demo.js",
-    "start": "node bin/reviewer.js"
+    "start": "node bin/reviewer.js",
+    "verify:legacy": "node bin/verify.js"
   },
   "dependencies": {
     "ethers": "6.17.0",

@@ -1,8 +1,10 @@
 # ApeX 独立审批服务
 
-zkLink 准备提交 `proveBlocks` 时，通过 Kafka 提供完整的 commit 与 proof 输入。ApeX 侧从原始字节重建交易和批次摘要，核查后回传签名。zkLink validator 把签名作为第三个参数提交给[候选合约](https://github.com/zkLinkProtocol/zklink-contracts/commit/c092f75963bfe03f31712d2b4025e59d09949b85)。本服务不连接链上 RPC，也不发送链上交易。
+zkLink 准备提交 `proveBlocks` 时，通过 Kafka 提供完整的 commit 与 proof 输入。ApeX 侧从原始字节重建交易和批次摘要，核查后回传签名。zkLink validator 把签名作为第三个参数提交给[测试合约](https://github.com/zkLinkProtocol/zklink-contracts/commit/c092f75963bfe03f31712d2b4025e59d09949b85)。本服务不连接链上 RPC，也不发送链上交易。
 
 **当前为 Arbitrum Sepolia 演练版。** 数据解码、摘要计算、签名、幂等存储和 Kafka 收发均已实现。ApeX 业务记录和风控决策使用 mock，默认对可解析且无复核标记的操作返回匹配和允许。禁止将此版本用于真实资金审批。
+
+**Kafka v3** 直接收发一个 JSON 对象。仅需一把独立审批私钥，沿用 FD 4。zkLink 网关也要切换至 v3，无需部署新合约。旧版的消息封装和 `peers` 配置与本版本不兼容。
 
 ## 快速复核
 
@@ -12,13 +14,17 @@ zkLink 准备提交 `proveBlocks` 时，通过 Kafka 提供完整的 commit 与 
 npm ci --ignore-scripts
 npm test
 npm run verify
+node verify.js 36865
+node verify.js --items
 npm run demo
 npm run demo -- --deny
 ```
 
-* `verify` 读取 [36864 样本](examples/approval-example.json) 和[固定的公开上下文](examples/public-context.json)。它从原始输入重算哈希，核对逐笔清单和 EIP-712 域，并按采集时间验证样本签名。原始 [commit](https://sepolia.arbiscan.io/tx/0x306749e90a8b8c4ce8e18327910ca468a70eb56bc238fdd1b476f9079080f0e1) 和 [prove](https://sepolia.arbiscan.io/tx/0xd623b42d3318c050d7c3c531cabe2e038c7d64056d677704e0f02165c37f1dfa) 来自升级前的公开交易。新签名由临时测试账户在演练中生成。
+* `verify` 重放 [36865–36886 的 22 组公网测试证明](examples/approved-36865-36886.json)，检查原始输入、父块链接、摘要、签名地址、nonce 0–21、合约事件及带签名的调用数据哈希。含 40 笔充值、14 笔转账。按链上交易时间核验历史签名。可用 [第一笔](https://sepolia.arbiscan.io/tx/0xa0bdc0ab4e0bbdb9bbfdebd0b81498e709429702b053e822d287281d888d7470) 和 [最后一笔](https://sepolia.arbiscan.io/tx/0x8e089d524c1878c4a3bd5f88d8920dae1a47b4c7b3376da9287a8174dd6345f8) 自行复查链上收录。这些历史数据来自升级后的合约，采集于 Kafka v3 切换前。
+* `node verify.js 36865` 展示该批次的签名、摘要与交易清单。`--items` 输出全部 54 笔交易。复制 [核查适配器模板](examples/records.example.cjs) 到仓库外，完成两个查询后运行 `node verify.js --records /path/to/records.cjs`。模板默认拒绝。此命令独立于运行中的 Kafka 服务，不发送审批。
+* `verify:legacy` 读取 [36864 样本](examples/approval-example.json) 和[固定的公开上下文](examples/public-context.json)。它从原始输入重算哈希，核对逐笔清单和 EIP-712 域，并按采集时间验证样本签名。原始 [commit](https://sepolia.arbiscan.io/tx/0x306749e90a8b8c4ce8e18327910ca468a70eb56bc238fdd1b476f9079080f0e1) 和 [prove](https://sepolia.arbiscan.io/tx/0xd623b42d3318c050d7c3c531cabe2e038c7d64056d677704e0f02165c37f1dfa) 来自升级前的公开交易。新签名由临时测试账户在演练中生成。
 * `demo` 在内存中生成一次性身份，用同一批次和新的截止时间演示通过。`--deny` 模拟风控拒绝。两种模式都不会向 Kafka 写入消息。
-* `test` 覆盖篡改金额、证明替换、错误签名人、域校验、记录缺失、拒绝、消息认证、发送失败后重试及重启后的幂等性。
+* `test` 覆盖篡改金额、证明替换、错误签名人、域校验、记录缺失、拒绝、消息格式和路由、发送失败后重试及重启后的幂等性。
 
 ## 请求和签名
 
@@ -55,13 +61,17 @@ ProofApproval(uint8 zkChainId,uint32 firstBlock,uint32 lastBlock,bytes32 parentH
 ## 启动 Kafka 演练
 
 1. 在 Linux 上复制 [配置模板](examples/config.example.json) 到仓库外的私有路径。双方使用相同的 topic 和 run。仅允许专用的 `apex-test-proof-approval-` 前缀、预先创建的隔离测试主题和本机回环 broker 地址。远程连接须使用受控的加密通道和适配的 broker advertised listener。
-2. 配置双方独立的传输地址、审批地址及 zkLink 提交人。核对测试网合约地址和允许的提交人。通过受控的进程文件描述符注入十六进制账户材料，FD 3 为审批侧 Kafka 传输身份，FD 4 为独立业务签名人。禁止把密钥放入代码、JSON、参数或应用日志。
-3. 设定单实例独占的持久化 `stateDir`，由当前服务账户持有，权限 0700。确保服务器时钟同步。进程管理器配置好上述文件描述符后运行以下入口。
+2. 双方固定 `cfg`、`topic`、`run`。在 broker 或网络侧限制读写权限，只有受信任的网关与审批服务应能向该主题写入。应用层不再校验 Kafka 发件人，知道 run 和 topic 的写入者也能发送请求或拒绝消息。合约验证独立审批签名，Kafka 权限由部署方负责。
+3. 删除旧配置的 `peers`，取消双方的消息签名凭据。保留审批账户、持久化记录和幂等目录。该目录由当前服务用户独占，权限 0700。先排空旧请求再切换双方，使用新 run 隔离历史流量。确认机器时钟同步。通过 FD 4 注入审批凭据。禁止在配置、参数或日志写入私钥。
 
 ```sh
-APEX_TEST_MOCK=1 node bin/reviewer.js /path/to/config.json
+APEX_TEST_MOCK=1 node bin/reviewer.js /path/to/config.json 4</path/to/approval.key
 ```
 
-[Kafka 传输](src/transport.js) 使用 `<topic>-<run>-reviewer` 消费组。消息 value 是 UTF-8 JSON，含 `payload` 原字符串和 `signature`。payload 的 JSON 字段为 `v=2, topic, run, id, kind, body`。传输方使用 `signMessage(getBytes(keccak256(toUtf8Bytes(payload))))` 签名。接收时必须对原字符串验签。外层 signature 用于识别消息发送人，只有 APPROVED 的 `body.sig` 能传给合约。
+[Kafka 传输](src/transport.js) 使用 `<topic>-<run>-reviewer` 消费组。消息 key 为 0x 开头的 32 字节摘要字符串，value 为 UTF-8 JSON，字段为 `v: 3, topic, run, id, kind, body`，没有外层 payload 或 signature。id 等于 key。APPROVED 的 body 只含 digest 和 73 字节 sig。DENIED 的 body 只含 reason。
 
-服务忽略其他会话、自己的回包和无法认证的消息。认证通过的请求只有在回复成功后才提交消费位点。签名结果先落盘。同一链、代理、审批人、epoch、nonce 在有效期内只接受同一摘要。此演练配置使用单分区、单实例及 930000 字节消息上限。多副本部署需要共享的事务型幂等存储、适当的 Kafka 权限隔离和故障恢复测试。
+服务忽略其他会话、自己的回包和格式不符的消息。有效请求的回复写入 Kafka 后才提交消费位点。审批结果先落盘，重试时复用。在同一链、代理、审批人、epoch、nonce 的有效期内仅接受同一摘要。演练使用单分区、单实例及 930000 字节消息上限。
+
+## 审批中断
+
+停掉 reviewer 后，未获批准的批次不能提交证明。zkLink 网关单次等待 22 秒，超时后由聚合器重试。有效期内复用同一摘要，已有签名的批次仍有可能完成。默认截止时间为申请后 900 秒，最后 60 秒停止使用旧签名，过期后重新申请。明确拒绝的申请会缓存到过期。恢复后检查最早未证明批次、审批 nonce 及执行进度。
