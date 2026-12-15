@@ -1,0 +1,16 @@
+{
+  "cfg": {
+    "chainId": 421614,
+    "proxy": "0x0849E9861E506D6295B4c6A2e5a9A35435989721",
+    "submitter": "0x526212fBD41080B455aE81014B5B6bF859c30094",
+    "approver": "<approval signer address>"
+  },
+  "peers": {
+    "zklink": "<zkLink transport address>",
+    "reviewer": "<reviewer transport address>"
+  },
+  "broker": "127.0.0.1:29092",
+  "topic": "apex-test-proof-approval-example",
+  "run": "replace-with-shared-run-id",
+  "stateDir": "/var/lib/apex-proof-reviewer"
+}
