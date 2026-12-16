@@ -6,6 +6,7 @@ const { validate } = require("../src/config");
 const { FileJournal } = require("../src/journal");
 const { IndependentReviewer, mockRecords } = require("../src/independent");
 const { connect } = require("../src/transport");
+const { createCallback } = require("../src/callback");
 
 function wallet(fd, expected) {
   const bytes = fs.readFileSync(fd);
@@ -21,7 +22,7 @@ function wallet(fd, expected) {
 async function main() {
   if (process.env.APEX_TEST_MOCK !== "1" || process.argv.length !== 3) {
     console.error(
-      "Usage: APEX_TEST_MOCK=1 node bin/reviewer.js /path/to/config.json (approval FD 4)"
+      "Usage: APEX_TEST_MOCK=1 node bin/reviewer.js /path/to/config.json (approval FD 4, RPC bearer FD 5 in HTTPS mode)"
     );
     process.exitCode = 1;
     return;
@@ -34,7 +35,8 @@ async function main() {
     mockRecords(),
     new FileJournal(config.stateDir)
   );
-  const service = await connect(config, reviewer);
+  const callback = config.rpcUrl ? createCallback(config, fs.readFileSync(5, "utf8")) : undefined;
+  const service = await connect(config, reviewer, callback);
   async function stop() {
     await service.close();
     process.exit(0);

@@ -6,7 +6,8 @@ const { checkKeys } = require("./protocol");
 
 // The mock signer may only process requests for the agreed testnet deployment.
 function validate(config) {
-  checkKeys(config, "cfg topic run broker stateDir");
+  const callback = Object.hasOwn(config, "rpcUrl");
+  checkKeys(config, "cfg topic run broker stateDir" + (callback ? " rpcUrl" : ""));
   const { cfg, topic, run, broker, stateDir } = config;
   checkKeys(cfg, "chainId proxy submitter approver");
   assert.equal(cfg.chainId, 421614);
@@ -21,7 +22,16 @@ function validate(config) {
   assert.equal(new Set(distinct).size, distinct.length, "use separate identities");
   assert(/^apex-test-proof-approval-[A-Za-z0-9-]{1,80}$/.test(topic));
   assert(/^[A-Za-z0-9-]{8,50}$/.test(run));
-  assert(/^127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(broker) && Number(broker.split(":")[1]) <= 65535);
+  const local = /^127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(broker) && Number(broker.split(":")[1]) <= 65535;
+  assert(typeof broker === "string");
+  if (callback) {
+    assert(typeof config.rpcUrl === "string" &&
+      /^https:\/\/d[a-z0-9]{8,30}\.cloudfront\.net\/rpc$/.test(config.rpcUrl), "use the test deposit RPC URL");
+    assert(local || /^apex-test-kafka-[a-f0-9]{16}\.elb\.ap-southeast-1\.amazonaws\.com:9092$/.test(broker),
+      "expected the test Kafka endpoint");
+  } else {
+    assert(local, "direct Kafka writes are local only");
+  }
   assert(path.isAbsolute(stateDir));
   return config;
 }

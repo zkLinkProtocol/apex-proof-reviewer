@@ -12,6 +12,7 @@ const { inspect, oldABI, verifyReply } = require("../src/protocol");
 const { FileJournal } = require("../src/journal");
 const { IndependentReviewer, mockRecords, MemoryJournal, review } = require("../src/independent");
 const { validate } = require("../src/config");
+const { createCallback } = require("../src/callback");
 const { messageHandler, readRequest } = require("../src/transport");
 const { request: sample } = require("../examples/approval-example.json");
 const approver = e.Wallet.createRandom();
@@ -234,4 +235,67 @@ test("mock service rejects shared identities, production chain and arbitrary top
     () =>
       new IndependentReviewer({ ...cfg, chainId: 42161 }, approver, mockRecords(), new MemoryJournal())
   );
+});
+
+const remote = {
+  ...config,
+  broker: "apex-test-kafka-0123456789abcdef.elb.ap-southeast-1.amazonaws.com:9092",
+  rpcUrl: "https://d0123456789abc.cloudfront.net/rpc",
+};
+test("external Kafka requires HTTPS and a separate RPC credential, with no direct write fallback", () => {
+  validate(remote);
+  assert.throws(() => validate({ ...config, broker: remote.broker }));
+  assert.throws(() => validate({ ...remote, broker: "other:9092" }));
+  for (const rpcUrl of ["", "http://d0123456789abc.cloudfront.net/rpc", remote.rpcUrl+"?t=1",
+    remote.rpcUrl+"/extra", "https://bad.invalid/rpc", "https://user@d0123456789abc.cloudfront.net/rpc"])
+    assert.throws(() => validate({ ...remote, rpcUrl }));
+  assert.throws(() => createCallback(remote, ""));
+  assert.throws(() => messageHandler({config:remote}));
+});
+
+test("HTTPS approves or denies before committing, and a failed POST reuses its signed receipt", async () => {
+  const events = [];
+  const frames = [];
+  const callback = createCallback(remote, "Bearer test-only\n", async (url, options) => {
+    assert.equal(url, remote.rpcUrl + "/proof-approval");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.method, "POST");
+    assert.equal(options.headers.authorization, "Bearer test-only");
+    assert(!options.body.includes("test-only"));
+    const rpc = JSON.parse(options.body);
+    const [frame] = rpc.params;
+    assert.deepEqual(rpc,{jsonrpc:"2.0",method:"submitProofApproval",params:[frame],id:frame.id});
+    frames.push(frame);
+    events.push(frame.kind);
+    if (frames.length === 1) return {status:503};
+    return {status:200,json:async()=>({jsonrpc:"2.0",id:frame.id,result:{status:"published",digest:frame.id}})};
+  });
+  const handle = messageHandler({
+    config:remote, clock:()=>now, reviewer:service(), callback,
+    consumer:{commitOffsets:async()=>events.push("ACK")},
+  });
+  await assert.rejects(handle(request()), /503/);
+  await handle(request());
+  assert.deepEqual(frames[0],frames[1]);
+  assert.equal(verifyReply(body,frames[1].body,cfg,now).signer,approver.address);
+  await handle(request({id:e.ZeroHash}));
+  assert.deepEqual(frames[2].body,{reason:"INDEPENDENT_CHECK_FAILED"});
+  assert.deepEqual(events,["APPROVED","APPROVED","ACK","DENIED","ACK"]);
+});
+
+test("wrong credentials, wrong digest and RPC errors do not advance the consumer", async () => {
+  for (const response of [
+    {status:401},
+    {status:200,json:async()=>({jsonrpc:"2.0",id:batch.digest,error:{code:-32602}})},
+    {status:200,json:async()=>({jsonrpc:"2.0",id:batch.digest,result:{status:"published",digest:e.ZeroHash}})},
+  ]) {
+    const callback = createCallback(remote,"test-only",async()=>response);
+    let advanced = false;
+    const handle = messageHandler({
+      config:remote, reviewer:service(), clock:()=>now, callback,
+      consumer:{commitOffsets:async()=>{advanced=true;}},
+    });
+    await assert.rejects(handle(request()), /callback/);
+    assert.equal(advanced,false);
+  }
 });

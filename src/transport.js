@@ -31,10 +31,12 @@ function wrapReply({ topic, run }, id, kind, body) {
 
 // KafkaJS processes a partition serially. We consume only the dedicated topic,
 // ignore our own replies, and ack a valid request only after its reply is durable.
-function messageHandler({ config, reviewer, clock, producer, consumer }) {
+function messageHandler({ config, reviewer, clock, producer, consumer, callback }) {
   const { topic } = config;
+  assert.equal(typeof callback === "function", Boolean(config.rpcUrl), "callback configuration mismatch");
   const publish = async (id, kind, body) => {
     const record = wrapReply(config, id, kind, body);
+    if (callback) return callback(JSON.parse(record.value));
     await producer.send({ topic, acks: -1, messages: [record] });
   };
   const handle = reviewerWorker({ reviewer, clock, publish });
@@ -59,8 +61,9 @@ function messageHandler({ config, reviewer, clock, producer, consumer }) {
   };
 }
 
-async function connect(config, reviewer) {
+async function connect(config, reviewer, callback) {
   const { topic, run, broker } = config;
+  assert.equal(typeof callback === "function", Boolean(config.rpcUrl), "callback configuration mismatch");
   const kafka = new Kafka({
     brokers: [broker],
     clientId: "apex-proof-reviewer",
@@ -70,7 +73,7 @@ async function connect(config, reviewer) {
     requestTimeout: 15000,
   });
   const groupId = topic + "-" + run + "-reviewer";
-  const producer = kafka.producer({ allowAutoTopicCreation: false, maxInFlightRequests: 1 });
+  const producer = callback ? null : kafka.producer({ allowAutoTopicCreation: false, maxInFlightRequests: 1 });
   const consumer = kafka.consumer({
     groupId,
     allowAutoTopicCreation: false,
@@ -79,10 +82,10 @@ async function connect(config, reviewer) {
   });
   const close = async () => {
     await consumer.disconnect();
-    await producer.disconnect();
+    await producer?.disconnect();
   };
   try {
-    await producer.connect();
+    await producer?.connect();
     await consumer.connect();
     await consumer.subscribe({ topic, fromBeginning: true });
     consumer.on(consumer.events.CRASH, () => {
@@ -95,6 +98,7 @@ async function connect(config, reviewer) {
       clock: () => Math.floor(Date.now() / 1000),
       producer,
       consumer,
+      callback,
     });
     await consumer.run({ autoCommit: false, partitionsConsumedConcurrently: 1, eachMessage });
     return { groupId, close };

@@ -1,10 +1,10 @@
 # ApeX 独立审批服务
 
-zkLink 准备提交 `proveBlocks` 时，通过 Kafka 提供完整的 commit 与 proof 输入。ApeX 侧从原始字节重建交易和批次摘要，核查后回传签名。zkLink validator 把签名作为第三个参数提交给[测试合约](https://github.com/zkLinkProtocol/zklink-contracts/commit/c092f75963bfe03f31712d2b4025e59d09949b85)。本服务不连接链上 RPC，也不发送链上交易。
+zkLink 准备提交 `proveBlocks` 时，通过 Kafka 提供完整的 commit 与 proof 输入。ApeX 侧从原始字节重建交易和批次摘要，核查后用测试网 deposit 已有的 HTTPS 入口和 Bearer 凭据回传结果。zkLink validator 把签名作为第三个参数提交给[测试合约](https://github.com/zkLinkProtocol/zklink-contracts/commit/c092f75963bfe03f31712d2b4025e59d09949b85)。本服务不连接链上 RPC，也不发送链上交易。
 
-**当前为 Arbitrum Sepolia 演练版。** 数据解码、摘要计算、签名、幂等存储和 Kafka 收发均已实现。ApeX 业务记录和风控决策使用 mock，默认对可解析且无复核标记的操作返回匹配和允许。禁止将此版本用于真实资金审批。
+**当前为 Arbitrum Sepolia 演练版。** 数据解码、摘要计算、签名、幂等存储、Kafka 消费和 HTTPS 回传均已实现。ApeX 业务记录和风控决策使用 mock，默认对可解析且无复核标记的操作返回匹配和允许。禁止将此版本用于真实资金审批。
 
-**Kafka v3** 直接收发一个 JSON 对象。仅需一把独立审批私钥，沿用 FD 4。zkLink 网关也要切换至 v3，无需部署新合约。旧版的消息封装和 `peers` 配置与本版本不兼容。
+**Kafka v3** 使用单层 JSON。外部审批程序只消费 Kafka，向 zkLink 提交 JSON-RPC 请求。网关验签后写回同一测试主题。审批私钥由 FD 4 提供，现有 deposit API 的 Bearer 凭据由 FD 5 提供，无需额外的消息签名密钥。
 
 ## 快速复核
 
@@ -58,15 +58,35 @@ ProofApproval(uint8 zkChainId,uint32 firstBlock,uint32 lastBlock,bytes32 parentH
 
 缺记录、异常、拒绝或带 `reviewFlags` 的操作都会阻止签名。多个来源应保留各自的业务凭据和审核日志。正式接入需替换模拟实现，独立托管签名权限并评审策略。
 
-## 启动 Kafka 演练
+## 测试网接入
 
-1. 在 Linux 上复制 [配置模板](examples/config.example.json) 到仓库外的私有路径。双方使用相同的 topic 和 run。仅允许专用的 `apex-test-proof-approval-` 前缀、预先创建的隔离测试主题和本机回环 broker 地址。远程连接须使用受控的加密通道和适配的 broker advertised listener。
-2. 双方固定 `cfg`、`topic`、`run`。在 broker 或网络侧限制读写权限，只有受信任的网关与审批服务应能向该主题写入。应用层不再校验 Kafka 发件人，知道 run 和 topic 的写入者也能发送请求或拒绝消息。合约验证独立审批签名，Kafka 权限由部署方负责。
-3. 删除旧配置的 `peers`，取消双方的消息签名凭据。保留审批账户、持久化记录和幂等目录。该目录由当前服务用户独占，权限 0700。先排空旧请求再切换双方，使用新 run 隔离历史流量。确认机器时钟同步。通过 FD 4 注入审批凭据。禁止在配置、参数或日志写入私钥。
+1. 把 [配置模板](examples/config.example.json) 复制到仓库外。使用交接配置指定的 `cfg`、`topic`、`run`，不要复用充值业务消费组。`broker` 填与测试网充值相同的 Kafka 域名及端口 9092。另加 `rpcUrl` 字段，值为已有的测试网 deposit HTTPS 地址，路径以 `/rpc` 结尾。不要把凭据写入配置。
+2. 服务用户独占的持久化 `stateDir` 目录权限设为 0700。确保时钟同步，同一审批地址只运行一个签名实例。FD 4 读取审批私钥，FD 5 读取原测试网 API Bearer 凭据的单行文本，可含 `Bearer ` 前缀。启用自动重启以便在 Kafka 或 HTTP 故障后从原位点重试。
+3. 从程序根目录执行下列命令。正式核验前须将 `bin/reviewer.js` 中的 `mockRecords()` 换成真实查询。离线 `--records` 参数不会自动改变在线服务。
 
 ```sh
-APEX_TEST_MOCK=1 node bin/reviewer.js /path/to/config.json 4</path/to/approval.key
+APEX_TEST_MOCK=1 node bin/reviewer.js /path/to/reviewer.qa.json 4</path/to/approval.key 5</path/to/deposit-bearer
 ```
+
+### HTTPS 回传
+
+客户端向 `rpcUrl` 后追加 `/proof-approval` 的地址发送 POST。复用 deposit 的 `Authorization: Bearer …`，方法为 `submitProofApproval`。`params` 为只含一条 v3 回包的数组，JSON-RPC `id` 与回包 `id` 相同。请勿调用充值用的 `sendTransaction` 提交审批。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "submitProofApproval",
+  "id": "0x…",
+  "params": [{
+    "v": 3, "topic": "<topic>", "run": "<run>", "id": "0x…",
+    "kind": "APPROVED", "body": {"digest": "0x…", "sig": "0x…"}
+  }]
+}
+```
+
+网关在 `result.digest` 返回对应摘要。`result.status` 为 `published` 表示已写入测试 Kafka，`duplicate` 表示同一回包已收到，`inactive` 表示当前没有等待该摘要的请求，未写入。三种情况均可继续消费。尚未获批的有效批次由 zkLink 继续申请。鉴权失败、网络错误、回复不匹配或 JSON-RPC 错误时不提交请求位点。审批通过后的链上结果以 zkLink 提交的交易收据为准。
+
+仅在受控本机联调中可省略 `rpcUrl` 和 FD 5，使用已获写权限的回环 broker 双向收发。公网 Kafka 无需写权限。两种模式都不使用 `peers` 或外层消息签名。
 
 [Kafka 传输](src/transport.js) 使用 `<topic>-<run>-reviewer` 消费组。消息 key 为 0x 开头的 32 字节摘要字符串，value 为 UTF-8 JSON，字段为 `v: 3, topic, run, id, kind, body`，没有外层 payload 或 signature。id 等于 key。APPROVED 的 body 只含 digest 和 73 字节 sig。DENIED 的 body 只含 reason。
 
@@ -83,7 +103,7 @@ APEX_TEST_MOCK=1 node bin/reviewer.js /path/to/config.json 4</path/to/approval.k
 }
 ```
 
-服务忽略其他会话、自己的回包和格式不符的消息。有效请求的回复写入 Kafka 后才提交消费位点。审批结果先落盘，重试时复用。在同一链、代理、审批人、epoch、nonce 的有效期内仅接受同一摘要。演练使用单分区、单实例及 930000 字节消息上限。
+服务忽略其他会话、自己的回包和格式不符的消息。HTTPS 模式收到匹配的确认后提交位点。本地模式等待 Kafka 写入成功。审批结果先落盘，重试时复用。在同一链、代理、审批人、epoch、nonce 的有效期内仅接受同一摘要。演练使用单分区、单实例及 930000 字节消息上限。
 
 ## 审批中断
 
