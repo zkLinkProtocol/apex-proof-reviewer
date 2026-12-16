@@ -198,6 +198,27 @@ test("a failed broker send leaves the offset open and retry uses a durable appro
   assert.notEqual(later.reply.sig, stored.reply.sig);
 });
 
+test("catch-up skips expired requests without signing or denying and handles the next live one", async () => {
+  const seen = [];
+  const verifier = service();
+  const { events, handle } = harness({
+    approve: (...args) => {
+      seen.push(args[2]);
+      return verifier.approve(...args);
+    },
+  });
+  for (const deadline of [now - 1, now]) {
+    const expired = { ...body, deadline };
+    await handle(request({ id: inspect(expired, cfg, now - 2).digest, body: expired }));
+  }
+  assert.deepEqual(events, ["ACK", "ACK"]);
+  assert.deepEqual(seen, []);
+  await handle(request());
+  assert.deepEqual(seen, [batch.digest]);
+  assert.equal(events[2].kind, "APPROVED");
+  assert.equal(events[3], "ACK");
+});
+
 test("mock service rejects shared identities, production chain and arbitrary topics", () => {
   for (const changes of [
     { peers: {} },

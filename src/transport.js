@@ -46,7 +46,13 @@ function messageHandler({ config, reviewer, clock, producer, consumer }) {
     } catch (_) {
       console.warn("Discarded malformed Kafka record", partition, message.offset);
     }
-    if (request) await handle(request);
+    if (request) {
+      // Catch-up can encounter many retries for expired approvals. The gateway
+      // no longer accepts those IDs, so acknowledge them without posting DENIED.
+      const deadline = request.body?.deadline;
+      const expired = Number.isSafeInteger(deadline) && deadline >= 0 && deadline <= (await clock());
+      if (!expired) await handle(request);
+    }
     await consumer.commitOffsets([
       { topic, partition, offset: (BigInt(message.offset) + 1n).toString() },
     ]);
